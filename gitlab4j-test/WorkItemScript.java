@@ -1,7 +1,8 @@
 ///usr/bin/env jbang "$0" "$@" ; exit $?
 
 //DEPS info.picocli:picocli:4.6.3
-//DEPS https://github.com/unblu/gitlab-workitem-graphql-client/commit/be727f4410d8cbc61d79cf71e563ba3bfec392a6
+//DEPS https://github.com/unblu/gitlab-workitem-graphql-client/commit/55588efdf774f4b31a009cb459777ccaad195811
+//--DEPS com.unblu.gitlab:gitlab-workitem-graphql-client:1.0.0-SNAPSHOT
 //DEPS io.smallrye:smallrye-graphql-client-implementation-vertx:2.13.0
 //DEPS org.jboss.logmanager:jboss-logmanager:3.1.1.Final
 //JAVA 17
@@ -20,6 +21,8 @@ import java.util.concurrent.Callable;
 
 import graphql.gitlab.api.WorkitemClientApi;
 import graphql.gitlab.model.Date;
+import graphql.gitlab.model.Label;
+import graphql.gitlab.model.LabelConnection;
 import graphql.gitlab.model.WorkItem;
 import graphql.gitlab.model.WorkItemConnection;
 import graphql.gitlab.model.WorkItemDeleteInput;
@@ -27,6 +30,7 @@ import graphql.gitlab.model.WorkItemDeletePayload;
 import graphql.gitlab.model.WorkItemID;
 import graphql.gitlab.model.WorkItemUpdateInput;
 import graphql.gitlab.model.WorkItemUpdatePayload;
+import graphql.gitlab.model.WorkItemWidgetLabels;
 import graphql.gitlab.model.WorkItemWidgetHierarchyUpdateInputWithChildren;
 import graphql.gitlab.model.WorkItemWidgetHierarchyUpdateInputWithParent;
 import graphql.gitlab.model.WorkItemWidgetStartAndDueDateUpdateInput;
@@ -72,7 +76,7 @@ public class WorkItemScript implements Callable<Integer> {
     Boolean logHttp;
 
     private static enum Action {
-        GET_WORKITEM, DELETE_WORKITEM, ADD_PARENT, REMOVE_PARENT, ADD_CHILDREN, UPDATE_DUE_DATE
+        GET_WORKITEM, GET_LABELS, DELETE_WORKITEM, ADD_PARENT, REMOVE_PARENT, ADD_CHILDREN, UPDATE_DUE_DATE
     }
 
     @Override
@@ -102,6 +106,9 @@ public class WorkItemScript implements Callable<Integer> {
         case GET_WORKITEM:
             getWorkItem(api);
             break;
+        case GET_LABELS:
+            getLabels(api);
+            break;
         case DELETE_WORKITEM:
             deleteWorkItem(api);
             break;
@@ -126,15 +133,59 @@ public class WorkItemScript implements Callable<Integer> {
 
     private void getWorkItem(WorkitemClientApi api) {
         if (id != null) {
-            WorkItem response = api.workItem(new WorkItemID(id));
+            WorkItem response = api.workItem(new WorkItemID(id), null);
             //System.out.println(response);
             printWorkItem(response);
         } else {
             ensureExists(namespace, "namespace");
             ensureExists(refs, "reference");
-            WorkItemConnection response = api.workItemsByReference(namespace, refs, null);
+            WorkItemConnection response = api.workItemsByReference(namespace, refs, refs.size(), null);
             System.out.println(response);
         }
+    }
+
+    /**
+     * Reads all labels of one work item, page by page (a page holds at most 100 labels). Takes --id, or --namespace and one --ref.
+     */
+    private void getLabels(WorkitemClientApi api) {
+        WorkItemID workItemId;
+        if (id != null) {
+            workItemId = new WorkItemID(id);
+        } else {
+            ensureExists(namespace, "namespace");
+            ensureExists(refs, "reference");
+            WorkItemConnection found = api.workItemsByReference(namespace, refs.subList(0, 1), 1, null);
+            if (found.getNodes() == null || found.getNodes().isEmpty()) {
+                throw new IllegalStateException("No work item found for " + refs.get(0) + " in " + namespace);
+            }
+            workItemId = found.getNodes().get(0).getId();
+        }
+        List<String> titles = new java.util.ArrayList<>();
+        String cursor = null;
+        int page = 0;
+        while (true) {
+            page++;
+            WorkItem item = api.workItem(workItemId, cursor);
+            LabelConnection labels = item.getWidgets().stream()
+                    .filter(WorkItemWidgetLabels.class::isInstance)
+                    .map(w -> ((WorkItemWidgetLabels) w).getLabels())
+                    .findFirst()
+                    .orElseThrow(() -> new IllegalStateException("No labels widget on " + workItemId));
+            if (page == 1) {
+                printWorkItem(item);
+                System.out.println("labels.count: " + labels.getCount());
+            }
+            System.out.println("page " + page + " (after " + cursor + "): " + labels.getNodes().size() + " labels, hasNextPage=" + labels.getPageInfo().getHasNextPage());
+            labels.getNodes().stream().map(Label::getTitle).forEach(titles::add);
+            if (!Boolean.TRUE.equals(labels.getPageInfo().getHasNextPage())) {
+                break;
+            }
+            cursor = labels.getPageInfo().getEndCursor();
+        }
+        System.out.println("total read: " + titles.size() + " labels, distinct: " + titles.stream().distinct().count());
+        titles.stream()
+                .filter(t -> !t.startsWith("uAffectsVersion:"))
+                .forEach(t -> System.out.println("  " + t + "  (position " + (titles.indexOf(t) + 1) + ")"));
     }
 
     private void deleteWorkItem(WorkitemClientApi api) {
